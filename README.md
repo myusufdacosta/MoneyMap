@@ -35,3 +35,14 @@ Actively developed. Core advisor/client system and AI scanning are fully tested 
 ---
 
 Built by [Yusuf Da Costa](https://github.com/myusufdacosta) — open to freelance and contract work.
+
+## Screenshots
+
+### Dashboard and health score
+![MoneyMap dashboard](Screenshots/moneymap-dashboard.png)
+
+### AI receipt scanner
+![AI receipt scanner](Screenshots/moneymap-receipt-scanner.png)
+
+### Debt and loan tracking
+![Debt tracking](Screenshots/moneymap-debt-tracking.png)
