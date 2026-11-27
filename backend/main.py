@@ -89,13 +89,19 @@ def root():
     return {"app": "MoneyMap", "status": "running"}
 
 @app.get("/health")
-def health():
-    """Reports whether the API can actually reach the database. Point
-    Render's health check here so a deploy only goes live once it can serve
-    real requests."""
-    if db_ready.is_set() and check_db_connection():
-        return {"status": "ok", "database": "ok"}
-    return JSONResponse(status_code=503, content={"status": "degraded", "database": "unavailable"})
+def health(check_db: bool = False):
+    """Safe to point Render's health check at: by default it never touches
+    the database, it only reports whether startup database setup finished.
+    That matters on databases that scale to zero (e.g. Neon's free plan): a
+    query every few seconds from the health checker would keep the database
+    awake 24/7 and burn through the free compute allowance.
+
+    Pass ?check_db=true for a real connectivity check when debugging by hand."""
+    if not db_ready.is_set():
+        return JSONResponse(status_code=503, content={"status": "starting", "database": "not ready"})
+    if check_db and not check_db_connection():
+        return JSONResponse(status_code=503, content={"status": "degraded", "database": "unavailable"})
+    return {"status": "ok", "database": "ok" if check_db else "ready"}
 
 @app.post("/register", response_model=schemas.Token)
 def register(user: schemas.UserCreate, db: Session = Depends(get_db)):
