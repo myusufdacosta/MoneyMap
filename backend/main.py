@@ -1,8 +1,12 @@
-from fastapi import FastAPI, Depends, HTTPException, Query
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, case
+from sqlalchemy.exc import OperationalError, InterfaceError, DisconnectionError
 from sqlalchemy.orm import Session
 from typing import List, Optional
-from database import engine, get_db, Base, run_lightweight_migrations
+from database import get_db, db_ready, init_db_with_retry, check_db_connection
 import models, schemas
 from auth import hash_password, verify_password, create_token, get_current_user, get_current_advisor
 from math import ceil
@@ -50,10 +54,28 @@ def check_scan_rate_limit(user_id: int):
             )
         history.append(now)
 
-Base.metadata.create_all(bind=engine)
-run_lightweight_migrations()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Database setup runs in the background so the server comes up even when
+    # the database is briefly unreachable (deploys, restarts, a sleeping
+    # free-tier database). Requests get a 503 until it's ready.
+    stop = threading.Event()
+    threading.Thread(target=init_db_with_retry, args=(stop,), daemon=True, name="db-init").start()
+    yield
+    stop.set()
 
-app = FastAPI(title="MoneyMap API")
+app = FastAPI(title="MoneyMap API", lifespan=lifespan)
+
+DB_UNAVAILABLE_DETAIL = "The database is temporarily unavailable — please try again in a moment."
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(InterfaceError)
+@app.exception_handler(DisconnectionError)
+async def database_unavailable(request: Request, exc: Exception):
+    # Connection-level failures mid-request (database restarting, network
+    # blip, timeout) become a clear, retryable 503 instead of a bare 500.
+    print(f"Database error on {request.method} {request.url.path}: {type(exc).__name__}", flush=True)
+    return JSONResponse(status_code=503, content={"detail": DB_UNAVAILABLE_DETAIL}, headers={"Retry-After": "10"})
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,6 +87,15 @@ app.add_middleware(
 @app.get("/")
 def root():
     return {"app": "MoneyMap", "status": "running"}
+
+@app.get("/health")
+def health():
+    """Reports whether the API can actually reach the database. Point
+    Render's health check here so a deploy only goes live once it can serve
+    real requests."""
+    if db_ready.is_set() and check_db_connection():
+        return {"status": "ok", "database": "ok"}
+    return JSONResponse(status_code=503, content={"status": "degraded", "database": "unavailable"})
 
 @app.post("/register", response_model=schemas.Token)
 def register(user: schemas.UserCreate, db: Session = Depends(get_db)):
@@ -245,23 +276,32 @@ def delete_goal(id: int, db: Session = Depends(get_db), user=Depends(get_current
     return {"ok": True}
 
 # Dashboard
-def compute_dashboard(db: Session, user_id: int, month: Optional[int] = None, year: Optional[int] = None):
+def month_prefix(month: Optional[int], year: Optional[int]):
     now = datetime.now()
     m = month or now.month
     y = year or now.year
-    prefix = f"{y}-{str(m).zfill(2)}"
+    return m, y, f"{y}-{str(m).zfill(2)}"
 
-    income = db.query(models.Income).filter(models.Income.user_id == user_id, models.Income.date.startswith(prefix)).all()
-    expenses = db.query(models.Expense).filter(models.Expense.user_id == user_id, models.Expense.date.startswith(prefix)).all()
+def month_totals(db: Session, user_id: int, prefix: str):
+    """Income and expense totals for one month, summed by the database rather
+    than by loading every row into Python."""
+    total_income = db.query(func.coalesce(func.sum(models.Income.amount), 0))\
+        .filter(models.Income.user_id == user_id, models.Income.date.startswith(prefix))\
+        .scalar()
+    total_expenses, needs, wants = db.query(
+        func.coalesce(func.sum(models.Expense.amount), 0),
+        func.coalesce(func.sum(case((models.Expense.type == "Need", models.Expense.amount), else_=0)), 0),
+        func.coalesce(func.sum(case((models.Expense.type == "Want", models.Expense.amount), else_=0)), 0),
+    ).filter(models.Expense.user_id == user_id, models.Expense.date.startswith(prefix)).one()
+    return float(total_income), float(total_expenses), float(needs), float(wants)
+
+def compute_dashboard(db: Session, user_id: int, month: Optional[int] = None, year: Optional[int] = None):
+    m, y, prefix = month_prefix(month, year)
+    total_income, total_expenses, needs, wants = month_totals(db, user_id, prefix)
     loans = db.query(models.Loan).filter(models.Loan.user_id == user_id).all()
-    recurring = db.query(models.RecurringPayment).filter(models.RecurringPayment.user_id == user_id).all()
-
-    total_income = sum(i.amount for i in income)
-    total_expenses = sum(e.amount for e in expenses)
+    total_recurring = float(db.query(func.coalesce(func.sum(models.RecurringPayment.amount), 0))
+        .filter(models.RecurringPayment.user_id == user_id).scalar())
     total_debt = sum(l.balance for l in loans)
-    total_recurring = sum(r.amount for r in recurring)
-    needs = sum(e.amount for e in expenses if e.type == "Need")
-    wants = sum(e.amount for e in expenses if e.type == "Want")
 
     loan_details = []
     for l in loans:
@@ -299,36 +339,14 @@ def dashboard(month: Optional[int] = None, year: Optional[int] = None, db: Sessi
     return compute_dashboard(db, user.id, month, year)
 
 def compute_financial_health(db: Session, user_id: int, month: Optional[int] = None, year: Optional[int] = None):
-    now = datetime.now()
-    m = month or now.month
-    y = year or now.year
-    prefix = f"{y}-{str(m).zfill(2)}"
-
-    income = db.query(models.Income)\
-        .filter(models.Income.user_id == user_id, models.Income.date.startswith(prefix))\
-        .all()
-
-    expenses = db.query(models.Expense)\
-        .filter(models.Expense.user_id == user_id, models.Expense.date.startswith(prefix))\
-        .all()
-
-    loans = db.query(models.Loan)\
-        .filter(models.Loan.user_id == user_id)\
-        .all()
-
-    goals = db.query(models.SavingsGoal)\
-        .filter(models.SavingsGoal.user_id == user_id)\
-        .all()
-
-    total_income = sum(i.amount for i in income)
-    total_expenses = sum(e.amount for e in expenses)
-
-    debt_payment = sum(l.monthly_payment for l in loans)
-
-    savings_balance = sum(g.saved for g in goals)
+    _, _, prefix = month_prefix(month, year)
+    total_income, total_expenses, _, wants = month_totals(db, user_id, prefix)
+    debt_payment = float(db.query(func.coalesce(func.sum(models.Loan.monthly_payment), 0))
+        .filter(models.Loan.user_id == user_id).scalar())
+    savings_balance = float(db.query(func.coalesce(func.sum(models.SavingsGoal.saved), 0))
+        .filter(models.SavingsGoal.user_id == user_id).scalar())
 
     # Debt Score
-
     if total_income > 0:
         debt_ratio = (debt_payment / total_income) * 100
         debt_score = max(0, min(100, round(100 - debt_ratio)))
@@ -336,7 +354,6 @@ def compute_financial_health(db: Session, user_id: int, month: Optional[int] = N
         debt_score = 0
 
     # Savings Score
-
     if total_income > 0:
         savings_rate = (savings_balance / total_income) * 100
         savings_score = min(100, round(savings_rate * 5))
@@ -344,32 +361,13 @@ def compute_financial_health(db: Session, user_id: int, month: Optional[int] = N
         savings_score = 0
 
     # Budget Score
-
-    wants = sum(
-        e.amount
-        for e in expenses
-        if e.type == "Want"
-    )
-
-    leakage_pct = (
-        (wants / total_expenses) * 100
-        if total_expenses > 0
-        else 0
-    )
-
-    budget_score = max(
-        0,
-        min(100, round(100 - leakage_pct))
-    )
+    leakage_pct = (wants / total_expenses) * 100 if total_expenses > 0 else 0
+    budget_score = max(0, min(100, round(100 - leakage_pct)))
 
     # Emergency Fund Score
-
     if total_expenses > 0:
         months_cover = savings_balance / total_expenses
-        emergency_score = min(
-            100,
-            round((months_cover / 6) * 100)
-        )
+        emergency_score = min(100, round((months_cover / 6) * 100))
     else:
         emergency_score = 0
 
@@ -409,54 +407,56 @@ def financial_health(
 ):
     return compute_financial_health(db, user.id, month, year)
 
-@app.get("/quick-wins", response_model=schemas.QuickWins)
-def quick_wins(
-    db: Session = Depends(get_db),
-    user=Depends(get_current_user)
-):
+def compute_quick_wins(db: Session, user_id: int):
     recommendations = []
 
-    loans = db.query(models.Loan)\
-        .filter(models.Loan.user_id == user.id)\
-        .all()
+    goal_count = db.query(func.count(models.SavingsGoal.id)).filter(models.SavingsGoal.user_id == user_id).scalar()
+    expense_count, want_count = db.query(
+        func.count(models.Expense.id),
+        func.coalesce(func.sum(case((models.Expense.type == "Want", 1), else_=0)), 0),
+    ).filter(models.Expense.user_id == user_id).one()
+    highest = db.query(models.Loan)\
+        .filter(models.Loan.user_id == user_id)\
+        .order_by(models.Loan.balance.desc())\
+        .first()
 
-    expenses = db.query(models.Expense)\
-        .filter(models.Expense.user_id == user.id)\
-        .all()
+    if goal_count == 0:
+        recommendations.append("Add a savings goal to improve your Financial Health score")
 
-    goals = db.query(models.SavingsGoal)\
-        .filter(models.SavingsGoal.user_id == user.id)\
-        .all()
+    if expense_count > 0 and want_count == expense_count:
+        recommendations.append("Categorise expenses as Needs and Wants for better insights")
 
-    if len(goals) == 0:
-        recommendations.append(
-            "Add a savings goal to improve your Financial Health score"
-        )
-
-    wants = [e for e in expenses if e.type == "Want"]
-
-    if len(expenses) > 0 and len(wants) == len(expenses):
-        recommendations.append(
-            "Categorise expenses as Needs and Wants for better insights"
-        )
-
-    if loans:
-        highest = max(loans, key=lambda l: l.balance)
-
-        recommendations.append(
-            f"Pay an extra R500 toward {highest.name} to reduce debt faster"
-        )
+    if highest:
+        recommendations.append(f"Pay an extra R500 toward {highest.name} to reduce debt faster")
 
     if not recommendations:
-        recommendations.append(
-            "Great work. Your finances are on track this month."
-        )
+        recommendations.append("Great work. Your finances are on track this month.")
 
+    return {"recommendations": recommendations}
+
+@app.get("/quick-wins", response_model=schemas.QuickWins)
+def quick_wins(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    return compute_quick_wins(db, user.id)
+
+@app.get("/overview")
+def overview(month: Optional[int] = None, year: Optional[int] = None, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Everything the Overview screen needs in one round trip on one pooled
+    connection, replacing six separate requests from the dashboard."""
+    m, y, _ = month_prefix(month, year)
+    prev_m, prev_y = (12, y - 1) if m == 1 else (m - 1, y)
+    recurring = db.query(models.RecurringPayment)\
+        .filter(models.RecurringPayment.user_id == user.id)\
+        .order_by(models.RecurringPayment.day_of_month)\
+        .all()
     return {
-        "recommendations": recommendations
+        "dashboard": compute_dashboard(db, user.id, m, y),
+        "prev_dashboard": compute_dashboard(db, user.id, prev_m, prev_y),
+        "health": compute_financial_health(db, user.id, m, y),
+        "prev_health": compute_financial_health(db, user.id, prev_m, prev_y),
+        "recurring": [schemas.RecurringRead.model_validate(r).model_dump() for r in recurring],
+        "quick_wins": compute_quick_wins(db, user.id),
     }
 
-# Receipt / bank statement scanning
 # Receipt / bank statement scanning
 @app.post("/scan-receipt", response_model=schemas.ScanResponse)
 def scan_receipt(payload: schemas.ScanRequest, user=Depends(get_current_user)):

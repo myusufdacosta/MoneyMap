@@ -18,16 +18,18 @@ export default function Dashboard({ goTo }) {
   const [quickWins, setQuickWins] = useState(null)
   const [showUpcoming, setShowUpcoming] = useState(false)
 
-  const prevMonth = month === 1 ? 12 : month - 1
-  const prevYear = month === 1 ? year - 1 : year
-
   useEffect(() => {
-    api(`/dashboard?month=${month}&year=${year}`).then(setData)
-    api(`/dashboard?month=${prevMonth}&year=${prevYear}`).then(setPrevData)
-    api("/recurring").then(r => setRecurring([...r].sort((a, b) => a.day_of_month - b.day_of_month)))
-    api(`/financial-health?month=${month}&year=${year}`).then(setHealth)
-    api(`/financial-health?month=${prevMonth}&year=${prevYear}`).then(setPrevHealth)
-    api("/quick-wins").then(setQuickWins)
+    // One request for the whole screen (current + previous month, recurring,
+    // quick wins) instead of six separate round trips.
+    api(`/overview?month=${month}&year=${year}`).then(o => {
+      if (!o || !o.dashboard) return // error response; the app-wide banner explains it
+      setData(o.dashboard)
+      setPrevData(o.prev_dashboard)
+      setHealth(o.health)
+      setPrevHealth(o.prev_health)
+      setRecurring(o.recurring)
+      setQuickWins(o.quick_wins)
+    }).catch(() => {})
   }, [month, year])
 
   if (!data) return <p className="text-gray-400 dark:text-gray-500 text-sm">Loading...</p>

@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react"
-import { getUser, clearAuth, getDarkMode, setDarkModePref, api } from "./utils/api"
+import { getUser, clearAuth, getDarkMode, setDarkModePref, api, SERVER_DOWN_EVENT, SERVER_UP_EVENT } from "./utils/api"
 import Login from "./pages/Login"
 import Dashboard from "./pages/Dashboard"
 import Income from "./pages/Income"
@@ -60,7 +60,41 @@ function SubNav({ tabs, active, onChange }) {
   )
 }
 
+// Shown across the whole app while the backend or its database is
+// unreachable, so failures read as "temporary, try again" rather than a crash.
+function ServerStatusBanner() {
+  const [down, setDown] = useState(false)
+  useEffect(() => {
+    const onDown = () => setDown(true)
+    const onUp = () => setDown(false)
+    window.addEventListener(SERVER_DOWN_EVENT, onDown)
+    window.addEventListener(SERVER_UP_EVENT, onUp)
+    return () => {
+      window.removeEventListener(SERVER_DOWN_EVENT, onDown)
+      window.removeEventListener(SERVER_UP_EVENT, onUp)
+    }
+  }, [])
+  if (!down) return null
+  return (
+    <div className="fixed top-0 left-0 right-0 z-[60] flex justify-center px-4 pt-3">
+      <div className="w-full max-w-lg bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3 shadow-sm">
+        <p className="text-xs">We're having trouble reaching the server. Your data is safe — this is usually back within a minute.</p>
+        <button onClick={() => window.location.reload()} className="text-xs font-medium border border-amber-300 dark:border-amber-700 rounded-lg px-3 py-1.5 flex-shrink-0">Retry</button>
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
+  return (
+    <>
+      <ServerStatusBanner />
+      <AppContent />
+    </>
+  )
+}
+
+function AppContent() {
   const [user, setUser] = useState(getUser())
   const [section, setSection] = useState("overview")
   const [moneyTab, setMoneyTab] = useState("expenses")
