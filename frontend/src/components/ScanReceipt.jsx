@@ -78,6 +78,11 @@ export default function ScanReceipt({ onAdded }) {
     const file = e.target.files?.[0]
     e.target.value = ""
     if (!file) return
+    // Matches the backend's ~10 MB cap. Images are resized below, so only PDFs can exceed it.
+    if (file.type === "application/pdf" && file.size > 10 * 1024 * 1024) {
+      setError("That PDF is over 10 MB — try exporting just the pages you need.")
+      return
+    }
 
     setStatus("scanning")
     setError("")
@@ -86,7 +91,8 @@ export default function ScanReceipt({ onAdded }) {
       const dataUrl = isPdf ? await readFileAsDataUrl(file) : await resizeImage(file)
       const result = await api("/scan-receipt", { method: "POST", body: JSON.stringify({ file: dataUrl }) })
       if (result.detail) {
-        setError(result.detail)
+        // FastAPI validation errors return detail as an array of objects, not a string.
+        setError(typeof result.detail === "string" ? result.detail : "That file couldn't be processed — try a smaller or different file.")
         setStatus("idle")
         return
       }

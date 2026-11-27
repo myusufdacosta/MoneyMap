@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 
 class UserCreate(BaseModel):
@@ -134,8 +134,12 @@ class FinancialHealth(BaseModel):
 class QuickWins(BaseModel):
     recommendations: list[str]
 
+# ~10 MB file once base64-encoded (base64 inflates size by 4/3). Rejected by
+# validation before any decoding, PDF rendering, or AI call happens.
+MAX_SCAN_DATA_URL_CHARS = 14_000_000
+
 class ScanRequest(BaseModel):
-    file: str  # base64 data URL — image/jpeg, image/png, or application/pdf
+    file: str = Field(max_length=MAX_SCAN_DATA_URL_CHARS)  # base64 data URL — image/jpeg, image/png, or application/pdf
 
 class ScannedExpense(BaseModel):
     description: str

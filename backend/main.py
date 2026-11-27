@@ -11,6 +11,9 @@ import os
 import json
 import base64
 import secrets
+import threading
+import time
+from collections import defaultdict, deque
 import anthropic
 import fitz  # PyMuPDF — renders PDF pages to images server-side before sending to Claude
 
@@ -23,6 +26,29 @@ MAX_PDF_PAGES = 2  # caps cost/latency on long statements; UI surfaces a "trunca
 INVITE_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # excludes 0/O/1/I to avoid mistypes
 INVITE_CODE_LENGTH = 8
 INVITE_EXPIRY_DAYS = 7
+SCAN_LIMIT_PER_HOUR = int(os.environ.get("SCAN_LIMIT_PER_HOUR", "20"))
+
+# Per-user sliding-window limit on /scan-receipt, since every call costs money
+# on the Anthropic account. Kept in memory: fine for a single Render instance,
+# but it resets on restart and isn't shared across instances — move it to
+# Redis or the database if the backend is ever scaled out.
+_scan_history = defaultdict(deque)
+_scan_lock = threading.Lock()
+
+def check_scan_rate_limit(user_id: int):
+    now = time.monotonic()
+    with _scan_lock:
+        history = _scan_history[user_id]
+        while history and now - history[0] > 3600:
+            history.popleft()
+        if len(history) >= SCAN_LIMIT_PER_HOUR:
+            retry_after = int(3600 - (now - history[0])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail=f"You've reached the limit of {SCAN_LIMIT_PER_HOUR} scans per hour. Try again in about {ceil(retry_after / 60)} minutes.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        history.append(now)
 
 Base.metadata.create_all(bind=engine)
 run_lightweight_migrations()
@@ -437,6 +463,8 @@ def scan_receipt(payload: schemas.ScanRequest, user=Depends(get_current_user)):
     if not ANTHROPIC_API_KEY:
         raise HTTPException(status_code=500, detail="Receipt scanning isn't configured on the server yet (missing ANTHROPIC_API_KEY).")
 
+    check_scan_rate_limit(user.id)
+
     file_data = payload.file
     if not file_data or not file_data.startswith("data:") or "," not in file_data:
         raise HTTPException(status_code=400, detail="No valid file was provided.")
@@ -530,10 +558,10 @@ For is_recurring, set to true if the transaction appears to be a fixed monthly d
         )
         raw = message.content[0].text if message.content else ""
     except Exception as e:
-        print(f"ANTHROPIC ERROR: {str(e)}", flush=True)
-        raise HTTPException(status_code=502, detail=f"Couldn't reach the AI scanner: {str(e)}")
+        # Log the error type only — the message can echo request content.
+        print(f"Anthropic scan error for user {user.id}: {type(e).__name__}", flush=True)
+        raise HTTPException(status_code=502, detail="Couldn't reach the AI scanner right now — please try again in a moment.")
     raw = raw.strip()
-    print(f"GROQ RAW RESPONSE (first 500 chars): {raw[:500]}", flush=True)
     if raw.startswith("```"):
         raw = raw.strip("`")
         if raw.lower().startswith("json"):
@@ -645,6 +673,20 @@ def link_advisor(payload: schemas.LinkAdvisorRequest, db: Session = Depends(get_
     user.role = "client"
     db.commit()
     return {"linked": True}
+
+@app.delete("/client/advisor")
+def unlink_advisor(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Lets a client revoke their advisor's access at any time. The link row
+    is deleted outright rather than marked "removed": AdvisorClient.client_id
+    is unique, so a leftover row would block the client from ever linking to
+    an advisor again. Access stops immediately because every advisor data
+    endpoint goes through get_linked_client()."""
+    if user.role == "advisor":
+        raise HTTPException(status_code=400, detail="Advisor accounts don't have an advisor to unlink.")
+    db.query(models.AdvisorClient).filter(models.AdvisorClient.client_id == user.id).delete()
+    user.role = "individual"
+    db.commit()
+    return {"linked": False}
 
 def get_linked_client(client_id: int, db: Session, advisor: models.User):
     """Confirms an active AdvisorClient link exists before any client data is

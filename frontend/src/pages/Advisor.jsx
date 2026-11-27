@@ -1,5 +1,12 @@
 import { useState, useEffect } from "react"
-import { api } from "../utils/api"
+import { api, getToken, getUser, setAuth } from "../utils/api"
+
+// Keeps the cached user's role in step with the server so the linked/unlinked
+// state survives a page reload.
+const storeRole = (role) => {
+  const u = getUser()
+  if (u) setAuth(getToken(), { ...u, role })
+}
 
 const healthColor = (score) =>
   score >= 75 ? "text-green-700" : score >= 60 ? "text-amber-600" : "text-red-600"
@@ -174,7 +181,23 @@ function ClientView({ initiallyLinked }) {
     if (result.detail) {
       setError(result.detail)
     } else {
+      storeRole("client")
       setLinked(true)
+    }
+    setLoading(false)
+  }
+
+  const unlink = async () => {
+    if (!window.confirm("Remove your advisor? They'll immediately lose access to your financial information.")) return
+    setLoading(true)
+    setError("")
+    const result = await api("/client/advisor", { method: "DELETE" })
+    if (result.detail) {
+      setError(typeof result.detail === "string" ? result.detail : "Couldn't remove your advisor. Try again.")
+    } else {
+      storeRole("individual")
+      setLinked(false)
+      setCode("")
     }
     setLoading(false)
   }
@@ -185,6 +208,10 @@ function ClientView({ initiallyLinked }) {
         <p className="text-2xl mb-2">🎉</p>
         <p className="text-sm font-medium text-gray-900 dark:text-gray-50">You're linked to an advisor</p>
         <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">They'll be able to view your financial overview to help guide your planning.</p>
+        <button onClick={unlink} disabled={loading} className="mt-4 text-xs text-red-500 border border-red-200 dark:border-red-900 rounded-lg px-3 py-1.5 disabled:opacity-50">
+          {loading ? "Removing..." : "Remove advisor access"}
+        </button>
+        {error && <p className="text-red-500 text-xs mt-2">{error}</p>}
       </div>
     )
   }

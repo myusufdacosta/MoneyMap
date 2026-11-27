@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -7,7 +8,13 @@ from sqlalchemy.orm import Session
 from database import get_db
 import models
 
-SECRET_KEY = "moneymap-secret-key-change-in-production"
+# Must be set in the environment (e.g. Render dashboard). Refusing to start
+# without it is deliberate: a hardcoded fallback would let anyone who has seen
+# the source forge a valid token for any user. Generate one with:
+#   python -c "import secrets; print(secrets.token_urlsafe(64))"
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+if not SECRET_KEY or len(SECRET_KEY) < 32:
+    raise RuntimeError("JWT_SECRET_KEY environment variable must be set to a random string of at least 32 characters.")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_DAYS = 30
 
